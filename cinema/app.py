@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -165,7 +165,8 @@ def create_app(config: Settings | None = None, *, start_services: bool = True) -
 
     @app.get("/api/meta")
     async def meta():
-        return {"instance": config.fluxer_origin, "title": f"{fluxer.brand['name']} Cinema", "branding": fluxer.brand}
+        return {"instance": config.fluxer_origin, "title": f"{fluxer.brand['name']} Cinema",
+                "branding": fluxer.brand, "seerr_url": config.seerr_url}
 
     @app.get("/auth/login")
     async def login(request: Request):
@@ -194,12 +195,26 @@ def create_app(config: Settings | None = None, *, start_services: bool = True) -
         await auth.require(request, fresh=True)
         return await cached(metadata, "libraries", jellyfin.libraries)
 
+    @app.get("/api/featured")
+    async def featured(request: Request):
+        await auth.require(request, fresh=True)
+        return await jellyfin.featured_movies()
+
+    @app.get("/api/genres")
+    async def genres(request: Request, parent: str | None = Query(default=None, pattern=r"^[a-fA-F0-9-]{32,36}$")):
+        await auth.require(request, fresh=True)
+        return await cached(metadata, ("genres", parent), lambda: jellyfin.genres(parent))
+
     @app.get("/api/items")
     async def items(request: Request, q: str = Query(default="", max_length=200),
                     parent: str | None = Query(default=None, pattern=r"^[a-fA-F0-9-]{32,36}$"),
-                    start: int = Query(default=0, ge=0, le=100000)):
+                    start: int = Query(default=0, ge=0, le=100000),
+                    letter: str | None = Query(default=None, pattern=r"^[A-Z#]$"),
+                    genre: str | None = Query(default=None, pattern=r"^[a-fA-F0-9-]{32,36}$"),
+                    sort: Literal["title", "title-desc", "newest", "oldest"] = "title"):
         await auth.require(request, fresh=True)
-        return await cached(metadata, ("browse", q, parent, start), lambda: jellyfin.browse(q, parent, start))
+        key = ("browse", q, parent, start, letter, genre, sort)
+        return await cached(metadata, key, lambda: jellyfin.browse(q, parent, start, letter=letter, genre=genre, sort=sort))
 
     @app.get("/api/items/{item_id}")
     async def item(request: Request, item_id: ItemId):
@@ -207,9 +222,12 @@ def create_app(config: Settings | None = None, *, start_services: bool = True) -
         return await cached(metadata, ("item", item_id), lambda: jellyfin.item(item_id))
 
     @app.get("/api/artwork/{item_id}")
-    async def artwork(request: Request, item_id: ItemId):
+    async def artwork(request: Request, item_id: ItemId, variant: Literal["poster", "backdrop"] = "poster"):
         await auth.require(request)
-        content, kind = await cached(images, item_id, lambda: jellyfin.artwork(item_id))
+        if variant == "backdrop":
+            content, kind = await cached(images, (item_id, variant), lambda: jellyfin.artwork(item_id, backdrop=True))
+        else:
+            content, kind = await cached(images, item_id, lambda: jellyfin.artwork(item_id))
         return Response(content, media_type=kind)
 
     @app.get("/api/player")

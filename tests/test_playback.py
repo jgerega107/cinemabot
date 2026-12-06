@@ -220,3 +220,36 @@ async def test_presence_only_exposes_actively_playing_title(player):
     assert player.fluxer.now_playing() == "Movie"
     player.reconnect = True
     assert player.fluxer.now_playing() is None
+
+
+async def test_season_queue_keeps_order_and_starts_only_if_idle(player, monkeypatch):
+    movie = await player.jellyfin.item(ID)
+    season = [{**movie, "id": f"{i:032x}", "type": "Episode", "episode": i} for i in range(1, 4)]
+
+    async def episodes(season_id, limit):
+        assert season_id == ID and limit >= len(season)
+        return season
+
+    monkeypatch.setattr(player.jellyfin, "season_episodes", episodes, raising=False)
+    await player.action(USER, Action(action="add_season", item_id=ID))
+    assert player.current["episode"] == 1
+    assert [item["episode"] for item in player.queue] == [2, 3]
+    await player.action(USER, Action(action="add_season", item_id=ID))
+    assert player.current["episode"] == 1
+    assert [item["episode"] for item in player.queue] == [2, 3, 1, 2, 3]
+    assert len({item["key"] for item in player.queue}) == 5
+
+
+async def test_season_queue_leaves_existing_entries_when_batch_cannot_fit(player, monkeypatch):
+    await player.action(USER, Action(action="add", item_id=ID))
+    await player.action(USER, Action(action="add", item_id=ID))
+    previous_queue = list(player.queue)
+
+    async def episodes(season_id, limit):
+        assert limit == 249
+        raise Problem(409, "This season will not fit in the queue.")
+
+    monkeypatch.setattr(player.jellyfin, "season_episodes", episodes, raising=False)
+    with pytest.raises(Problem, match="will not fit"):
+        await player.action(USER, Action(action="add_season", item_id=ID))
+    assert player.queue == previous_queue

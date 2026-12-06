@@ -1,5 +1,7 @@
 import pytest
 
+from cinema.config import Settings
+
 
 @pytest.mark.parametrize("host", [
     "localhost", "127.0.0.1", "[::1]", "10.0.0.1", "172.16.0.1",
@@ -41,3 +43,13 @@ def test_invalid_encoder_rejected(config, monkeypatch):
     monkeypatch.setenv("VIDEO_ENCODER", "not-an-encoder")
     with pytest.raises(ValueError, match="video_encoder"):
         type(config)(_env_file=None, **config.model_dump(exclude={"video_encoder"}))
+
+
+def test_optional_seerr_url(config):
+    assert config.seerr_url is None
+    assert Settings.request_url("") is None
+    assert Settings.request_url("https://requests.example.test/seerr") == "https://requests.example.test/seerr"
+    with pytest.raises(ValueError, match="SEERR_URL"):
+        Settings.request_url("javascript:alert(1)")
+    with pytest.raises(ValueError, match="SEERR_URL"):
+        Settings.request_url("https://user:pass@requests.example.test")
