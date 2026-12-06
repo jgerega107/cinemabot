@@ -12,11 +12,13 @@ from cinema.jellyfin import PLAYABLE, Jellyfin, Source
 from cinema.supervisor import Supervisor
 
 log = logging.getLogger(__name__)
+QUEUE_LIMIT = 250
 
 
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    action: Literal["add", "play", "pause", "resume", "seek", "skip", "stop", "remove", "move", "volume", "tracks"]
+    action: Literal["add", "add_season", "play", "pause", "resume", "seek",
+                    "skip", "stop", "remove", "move", "volume", "tracks"]
     item_id: str | None = Field(default=None, pattern=r"^[a-fA-F0-9-]{32,36}$")
     key: str | None = Field(default=None, max_length=36)
     position: float | None = Field(default=None, ge=0)
@@ -88,21 +90,27 @@ class Playback:
             requester = await self.fluxer.member(user["id"])
             channel = self.authorize(user["id"])
             action = command.action
-            if action in {"add", "play"}:
+            if action in {"add", "add_season", "play"}:
                 if not command.item_id:
                     raise Problem(400, "Choose a title.")
-                if len(self.queue) >= 250:
-                    raise Problem(409, "The queue is full.")
-                item = await self.jellyfin.item(command.item_id)
-                if item["type"] not in PLAYABLE:
-                    raise Problem(400, "Choose a movie or episode.")
-                self.authorize(user["id"], channel)
-                row = {**item, "key": str(uuid4()), "requested_by": requester["name"],
-                       "requester": {key: requester.get(key) for key in ("id", "name", "avatar")}}
-                if action == "play" or not self.current:
-                    await self._load(row, channel, user_id=user["id"])
+                room = QUEUE_LIMIT - len(self.queue)
+                if action == "add_season":
+                    items = await self.jellyfin.season_episodes(command.item_id, room + (self.current is None))
                 else:
-                    self.queue.append(row)
+                    if room <= 0:
+                        raise Problem(409, "The queue is full.")
+                    item = await self.jellyfin.item(command.item_id)
+                    if item["type"] not in PLAYABLE:
+                        raise Problem(400, "Choose a movie or episode.")
+                    items = [item]
+                self.authorize(user["id"], channel)
+                person = {key: requester.get(key) for key in ("id", "name", "avatar")}
+                rows = [{**item, "key": str(uuid4()), "requested_by": requester["name"], "requester": person}
+                        for item in items]
+                if action == "play" or not self.current:
+                    await self._load(rows[0], channel, user_id=user["id"])
+                    rows = rows[1:]
+                self.queue.extend(rows)
             elif action == "stop":
                 await self._stop(clear=True)
             elif action in {"remove", "move"}:

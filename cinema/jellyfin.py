@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import unicodedata
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import UUID
@@ -47,13 +48,17 @@ def artwork_sources(item: dict) -> list[tuple[str, str]]:
 
 def public_item(item: dict) -> dict:
     """Explicit allowlist: Jellyfin DTOs can contain paths, URLs, and tokens."""
+    images = artwork_sources(item)
     return {
         "id": item["Id"], "title": item.get("Name", "Untitled"), "type": item.get("Type"),
         "year": item.get("ProductionYear"), "overview": item.get("Overview", ""),
+        "genres": item.get("Genres") or [],
         "duration": (item.get("RunTimeTicks") or 0) / TICKS,
         "series": item.get("SeriesName"), "season": item.get("ParentIndexNumber"),
         "episode": item.get("IndexNumber"),
-        "artwork": f"/api/artwork/{item['Id']}" if artwork_sources(item) else None,
+        "artwork": f"/api/artwork/{item['Id']}" if images else None,
+        "backdrop": f"/api/artwork/{item['Id']}?variant=backdrop"
+        if any(kind in {"Backdrop", "Thumb"} for _, kind in images) else None,
         "audio": [{"index": s["Index"], "title": s.get("DisplayTitle") or s.get("Language") or "Audio"}
                   for s in item.get("MediaStreams", []) if s.get("Type") == "Audio"],
         "subtitles": [{"index": s["Index"], "title": s.get("DisplayTitle") or s.get("Language") or "Subtitles"}
@@ -132,24 +137,143 @@ class Jellyfin:
     async def item(self, item_id: str) -> dict:
         return public_item(await self.raw_item(item_id))
 
-    async def browse(self, query: str = "", parent: str | None = None, start: int = 0) -> dict:
-        params = {"IncludeItemTypes": "Movie,Series", "Recursive": "true", "Limit": 40,
-                  "StartIndex": start, "Fields": "Overview", "SortBy": "SortName", "SortOrder": "Ascending"}
+    async def browse(self, query: str = "", parent: str | None = None, start: int = 0, *,
+                     letter: str | None = None, genre: str | None = None, sort: str = "title") -> dict:
+        path = f"/Users/{self.config.jellyfin_user_id}/Items"
+        params = {"IncludeItemTypes": "Movie,Series", "Recursive": "true",
+                  "Fields": "Overview,Genres", "SortBy": "SortName", "SortOrder": "Ascending"}
         if parent:
             item = await self.raw_item(parent)
             params["ParentId"] = parent
             if item["Type"] in {"Series", "Season"}:
                 params.update(IncludeItemTypes="Season" if item["Type"] == "Series" else "Episode",
                               Recursive="false", SortBy="IndexNumber")
+                letter, genre, sort = None, None, "title"
+
         if query:
             params["SearchTerm"] = query
-        result = await self.request("GET", f"/Users/{self.config.jellyfin_user_id}/Items", params=params)
-        return {"items": [public_item(i) for i in result.get("Items", []) if i.get("Type") in CATALOG],
-                "total": result.get("TotalRecordCount", 0), "start": start}
+        if genre:
+            params["GenreIds"] = genre
+        if sort in {"newest", "oldest"}:
+            params["SortBy"] = "ProductionYear,SortName"
+        if sort in {"title-desc", "newest"}:
+            params["SortOrder"] = "Descending,Ascending" if sort == "newest" else "Descending"
+        if letter:
+            items, total = await self._browse_by_letter(path, params, start, letter)
+        else:
+            result = await self.request("GET", path, params={**params, "Limit": 40, "StartIndex": start})
+            items, total = result.get("Items") or [], result.get("TotalRecordCount", 0)
+        return {"items": [public_item(item) for item in items if item.get("Type") in CATALOG],
+                "total": total, "start": start}
 
-    async def artwork(self, item_id: str) -> tuple[bytes, str]:
+    async def _browse_by_letter(self, path: str, params: dict, start: int, letter: str) -> tuple[list, int]:
+        # Jellyfin filters its sort name, which can omit leading articles or be overridden.
+        # Scan the visible names with images off, then fetch full data only for the requested page.
+        scan = {**params, "EnableImages": "false", "Limit": 250}
+        del scan["Fields"]
+        page_ids = []
+        offset = total = 0
+        while True:
+            result = await self.request("GET", path, params={**scan, "StartIndex": offset})
+            items = result.get("Items") or []
+            for item in items:
+                if item.get("Type") not in CATALOG:
+                    continue
+                name = (item.get("Name") or "Untitled").lstrip()
+                prefix = unicodedata.normalize("NFKD", name)[:1].upper()
+                if len(prefix) != 1 or not "A" <= prefix <= "Z":
+                    prefix = "#"
+                if prefix == letter:
+                    if start <= total < start + 40:
+                        page_ids.append(item["Id"])
+                    total += 1
+            offset += len(items)
+            reported = result.get("TotalRecordCount")
+            if not items or (reported is not None and offset >= reported) or (reported is None and len(items) < 250):
+                break
+
+        if not page_ids:
+            return [], total
+        result = await self.request("GET", path, params={**params, "Ids": ",".join(page_ids), "Limit": 40})
+        by_id = {item["Id"]: item for item in result.get("Items") or []}
+        return [by_id[item_id] for item_id in page_ids if item_id in by_id], total
+
+    async def season_episodes(self, season_id: str, limit: int) -> list[dict]:
+        season = await self.raw_item(season_id)
+        if season["Type"] != "Season":
+            raise Problem(400, "Choose a TV season.")
+        if limit < 1:
+            raise Problem(409, "The queue is full.")
+
+        path = f"/Users/{self.config.jellyfin_user_id}/Items"
+        params = {"ParentId": season_id, "IncludeItemTypes": "Episode", "Recursive": "false",
+                  "IsMissing": "false", "SortBy": "IndexNumber,SortName", "SortOrder": "Ascending",
+                  "Fields": "Overview,Genres,MediaStreams"}
+        episodes = {}
+        offset = 0
+        while True:
+            size = min(100, limit + 1 - len(episodes))
+            result = await self.request("GET", path, params={**params, "StartIndex": offset, "Limit": size})
+            batch = result.get("Items") or []
+            total = result.get("TotalRecordCount")
+            if total is not None and total > limit:
+                raise Problem(409, "This season will not fit in the queue.")
+            for item in batch:
+                if item.get("Type") == "Episode":
+                    episodes.setdefault(item["Id"], public_item(item))
+            if len(episodes) > limit:
+                raise Problem(409, "This season will not fit in the queue.")
+            offset += len(batch)
+            if len(episodes) != offset:
+                raise Problem(503, "Jellyfin returned an incomplete season. Try again.")
+            if total is not None and offset >= total:
+                break
+            if not batch:
+                if total is not None:
+                    raise Problem(503, "Jellyfin returned an incomplete season. Try again.")
+                break
+        if total is not None and offset != total:
+            raise Problem(503, "Jellyfin returned an incomplete season. Try again.")
+        if not episodes:
+            raise Problem(400, "This season has no available episodes.")
+        return list(episodes.values())
+
+    async def featured_movies(self) -> list[dict]:
+        """Sample the shared movie library independently of catalog paging and sorting."""
+        path = f"/Users/{self.config.jellyfin_user_id}/Items"
+        params = {"Recursive": "true", "SortBy": "Random", "HasOverview": "true",
+                  "Fields": "Overview,Genres", "Limit": 18, "IncludeItemTypes": "Movie"}
+        data = await self.request("GET", path, params=params)
+        movies = {}
+        for item in data.get("Items") or []:
+            if item.get("Type") != "Movie" or not (item.get("Overview") or "").strip():
+                continue
+            movie = public_item(item)
+            if movie["artwork"]:
+                movies.setdefault(movie["id"], movie)
+            if len(movies) == 6:
+                break
+        return list(movies.values())
+
+    async def genres(self, parent: str | None = None) -> list:
+        params = {"UserId": self.config.jellyfin_user_id, "IncludeItemTypes": "Movie,Series",
+                  "EnableImages": "false"}
+        if parent:
+            item = await self.raw_item(parent)
+            if item["Type"] != "CollectionFolder":
+                return []
+            params["ParentId"] = parent
+        result = await self.request("GET", "/Genres", params=params)
+        genres = [{"id": genre["Id"], "title": genre["Name"]} for genre in result.get("Items") or []
+                  if genre.get("Id") and genre.get("Name")]
+        return sorted(genres, key=lambda genre: genre["title"].casefold())
+
+    async def artwork(self, item_id: str, *, backdrop: bool = False) -> tuple[bytes, str]:
         item = await self.raw_item(item_id)
-        for source_id, kind in artwork_sources(item):
+        images = artwork_sources(item)
+        if backdrop:
+            images = [(source, kind) for wanted in ("Backdrop", "Thumb") for source, kind in images if kind == wanted]
+        for source_id, kind in images:
             if source_id != item_id:
                 # Image endpoints alone do not enforce the selected user's library access.
                 try:
@@ -161,7 +285,7 @@ class Jellyfin:
             path = f"/Items/{source_id}/Images/{kind}"
             async with self.http.stream("GET", self.config.jellyfin_url + path,
                                         headers=self.headers,
-                                        params={"maxWidth": 500, "quality": 85, "format": "Webp"}) as r:
+                                        params={"maxWidth": 1200 if backdrop else 500, "quality": 85, "format": "Webp"}) as r:
                 if r.status_code == 404:
                     continue
                 if not r.is_success:

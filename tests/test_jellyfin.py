@@ -304,3 +304,131 @@ async def test_direct_stream_requires_prepared_url_and_allows_copy(config, url):
             source = await jf.resolve(ID, 10, None, -1)
             assert source.transcoded and source.seek == 10
             assert parse_qs(urlsplit(source.url).query)["AllowVideoStreamCopy"] == ["true"]
+
+
+async def test_letter_filter_uses_display_titles_across_pages_and_keeps_filtered_order(config):
+    genre = "c" * 32
+    movies = [{"Id": f"{i:032x}", "Type": "Movie", "Name": f"The film {i}", "SortName": f"Film {i}"}
+              for i in range(44)]
+    filler = [{"Id": f"{i + 100:032x}", "Type": "Movie", "Name": "Different title"} for i in range(209)]
+    ordered = [*movies[:41], *filler, *movies[41:]]
+    scans = []
+
+    def remote(request):
+        params = request.url.params
+        assert request.url.path == f"/Users/{config.jellyfin_user_id}/Items"
+        assert params["GenreIds"] == genre
+        assert params["SearchTerm"] == "film"
+        assert params["SortBy"] == "ProductionYear,SortName"
+        if "Ids" in params:
+            assert params["Fields"] == "Overview,Genres"
+            assert params["Ids"].split(",") == [movie["Id"] for movie in movies[40:]]
+            return httpx.Response(200, json={"Items": list(reversed(movies[40:]))})
+        assert params["EnableImages"] == "false"
+        assert "Fields" not in params
+        offset = int(params["StartIndex"])
+        scans.append(offset)
+        return httpx.Response(200, json={"Items": ordered[offset:offset + 250], "TotalRecordCount": len(ordered)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as http:
+        jellyfin = Jellyfin(config, http)
+        jellyfin.ready = True
+        result = await jellyfin.browse("film", start=40, letter="T", genre=genre, sort="newest")
+
+    assert scans == [0, 250]
+    assert result["total"] == 44 and result["start"] == 40
+    assert [item["title"] for item in result["items"]] == [movie["Name"] for movie in movies[40:]]
+
+
+async def test_genres_use_the_dedicated_account_and_selected_library(config):
+    def remote(request):
+        if request.url.path.endswith(f"/Items/{ID}"):
+            return httpx.Response(200, json={"Id": ID, "Type": "CollectionFolder"})
+        assert request.url.path == "/Genres"
+        assert request.url.params["UserId"] == config.jellyfin_user_id
+        assert request.url.params["ParentId"] == ID
+        assert request.url.params["IncludeItemTypes"] == "Movie,Series"
+        return httpx.Response(200, json={"Items": [
+            {"Id": "1", "Name": "Western", "Path": "/private"},
+            {"Id": "2", "Name": "Animation"},
+        ]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as http:
+        jellyfin = Jellyfin(config, http)
+        jellyfin.ready = True
+        assert await jellyfin.genres(ID) == [
+            {"id": "2", "title": "Animation"}, {"id": "1", "title": "Western"}
+        ]
+
+
+async def test_feature_backdrop_uses_landscape_image_without_changing_poster(config):
+    artwork_item = {**ITEM, "ImageTags": {"Primary": "poster"}, "BackdropImageTags": ["landscape"]}
+    images = []
+
+    def remote(request):
+        if "/Images/" not in request.url.path:
+            return httpx.Response(200, json=artwork_item)
+        images.append((request.url.path.rsplit("/", 1)[1], request.url.params["maxWidth"]))
+        return httpx.Response(200, content=b"image", headers={"content-type": "image/webp"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as http:
+        jellyfin = Jellyfin(config, http)
+        jellyfin.ready = True
+        metadata = await jellyfin.item(ID)
+        assert metadata["artwork"] == f"/api/artwork/{ID}"
+        assert metadata["backdrop"] == f"/api/artwork/{ID}?variant=backdrop"
+        await jellyfin.artwork(ID)
+        await jellyfin.artwork(ID, backdrop=True)
+
+    assert images == [("Primary", "500"), ("Backdrop", "1200")]
+
+
+async def test_featured_movies_use_random_library_sample_without_duplicate_or_incomplete_items(config):
+    movie = {**ITEM, "Overview": "Description", "ImageTags": {"Primary": "poster"}}
+    without_art = {**movie, "Id": "c" * 32, "ImageTags": {}}
+    without_overview = {**movie, "Id": "d" * 32, "Overview": " "}
+    tv = {**movie, "Id": "e" * 32, "Type": "Series"}
+    more = [{**movie, "Id": f"{n:032x}"} for n in range(10)]
+
+    def remote(request):
+        assert request.url.path == f"/Users/{config.jellyfin_user_id}/Items"
+        assert request.url.params["SortBy"] == "Random"
+        assert request.url.params["IncludeItemTypes"] == "Movie"
+        assert request.url.params["HasOverview"] == "true"
+        return httpx.Response(200, json={"Items": [movie, movie, without_art, without_overview, tv, *more]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as http:
+        jellyfin = Jellyfin(config, http)
+        jellyfin.ready = True
+        result = await jellyfin.featured_movies()
+    assert [item["id"] for item in result] == [ID, *(item["Id"] for item in more[:5])]
+
+
+async def test_season_episode_lookup_keeps_the_complete_jellyfin_order(config):
+    episodes = [
+        {"Id": f"{i:032x}", "Type": "Episode", "IndexNumber": i, "Name": f"Episode {i}"}
+        for i in range(1, 122)
+    ]
+    offsets = []
+
+    def remote(request):
+        if request.url.path.endswith(f"/Items/{ID}"):
+            return httpx.Response(200, json={"Id": ID, "Type": "Season"})
+        params = request.url.params
+        assert params["ParentId"] == ID
+        assert params["IncludeItemTypes"] == "Episode"
+        assert params["SortBy"] == "IndexNumber,SortName"
+        assert params["IsMissing"] == "false"
+        offset = int(params["StartIndex"])
+        offsets.append(offset)
+        return httpx.Response(200, json={"TotalRecordCount": len(episodes),
+                                        "Items": episodes[offset:offset + int(params["Limit"])]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as http:
+        jellyfin = Jellyfin(config, http)
+        jellyfin.ready = True
+        result = await jellyfin.season_episodes(ID, 250)
+        assert offsets == [0, 100]
+        assert [item["episode"] for item in result] == list(range(1, 122))
+        with pytest.raises(Problem, match="will not fit"):
+            await jellyfin.season_episodes(ID, 120)

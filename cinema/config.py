@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     jellyfin_url: str
     jellyfin_user_id: str
     jellyfin_access_token: SecretStr
+    seerr_url: str | None = None
     jellyfin_force_transcode: bool = False
     video_encoder: Literal["auto", "software", "hardware", "vaapi", "nvenc"] = "auto"
     video_bitrate: int = Field(default=6_000_000, ge=500_000, le=20_000_000)
@@ -60,6 +61,18 @@ class Settings(BaseSettings):
         if p.scheme not in {"http", "https"} or not p.hostname or p.username or p.password or p.query or p.fragment:
             raise ValueError("Expected a private Jellyfin HTTP(S) base URL")
         return value.rstrip("/")
+
+    @field_validator("seerr_url")
+    @classmethod
+    def request_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        value = value.strip()
+        url = urlsplit(value)
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                or url.password is not None or any(c.isspace() or c == chr(92) for c in value)):
+            raise ValueError("SEERR_URL must be an HTTP(S) URL without credentials")
+        return value
 
     def validate_transport(self) -> None:
         if not self.public_origin.startswith("https://"):

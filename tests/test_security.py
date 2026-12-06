@@ -72,8 +72,8 @@ async def test_catalog_cache_reauthorizes_and_read_limit_stops_upstreams(app, si
         if removed:
             raise Problem(403, "Membership removed")
         return {"id": uid, "name": "Alex"}
-    async def browse(*args):
-        fetches.append(args)
+    async def browse(*args, **filters):
+        fetches.append((args, filters))
         return {"items": [], "total": 0}
     monkeypatch.setattr(app.state.fluxer, "member", member)
     monkeypatch.setattr(app.state.jellyfin, "browse", browse)
@@ -211,3 +211,25 @@ async def test_brotli_rejected_before_decoder_or_body_read(client):
             event_hooks={"response": [reject_brotli]}) as http:
         with pytest.raises(Problem, match="unsupported"):
             await http.get("https://upstream.test")
+
+
+async def test_featured_route_requires_sign_in_and_uses_shared_library(app, client, signed_in, monkeypatch):
+    session = signed_in.cookies.get("__Host-cinema")
+    signed_in.cookies.clear()
+    assert (await client.get("/api/featured")).status_code == 401
+    signed_in.cookies.set("__Host-cinema", session)
+    app.state.jellyfin.ready = True
+
+    async def featured():
+        return [{"id": "f" * 32, "title": "Example movie", "type": "Movie"}]
+
+    monkeypatch.setattr(app.state.jellyfin, "featured_movies", featured)
+    response = await signed_in.get("/api/featured")
+    assert response.status_code == 200
+    assert response.json() == [{"id": "f" * 32, "title": "Example movie", "type": "Movie"}]
+
+
+async def test_request_portal_metadata_is_optional_and_configured_by_server(app, client, config):
+    assert (await client.get("/api/meta")).json()["seerr_url"] is None
+    config.seerr_url = "https://requests.example.test/seerr"
+    assert (await client.get("/api/meta")).json()["seerr_url"] == config.seerr_url

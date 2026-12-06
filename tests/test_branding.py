@@ -8,11 +8,11 @@ from cinema.fluxer import Fluxer
 
 def test_branding_validates_assets_and_has_safe_defaults():
     brand = branding({"app_public": {"branding": {
-        "product_name": " Gammy Land ", "theme_color": "#EC4899",
+        "product_name": " Test Community ", "theme_color": "#EC4899",
         "logo_url": "javascript:alert(1)", "icon_url": "/media/icon.png",
         "favicon_url": "https://cdn.test/icon.png",
     }}}, "https://chat.test")
-    assert brand["name"] == "Gammy Land"
+    assert brand["name"] == "Test Community"
     assert brand["color"] == "#ec4899"
     assert brand["logo"] is None
     assert brand["icon"] == "https://chat.test/media/icon.png"
@@ -42,16 +42,16 @@ async def test_requester_avatar_uses_discovered_media_and_community_profile(conf
 
 async def test_metadata_and_csp_allow_only_validated_asset_origins(app, client):
     app.state.fluxer.brand = branding({"app_public": {"branding": {
-        "product_name": "Gammy Land", "theme_color": "#ec4899", "icon_url": "https://brand.test/icon.png",
+        "product_name": "Test Community", "theme_color": "#ec4899", "icon_url": "https://brand.test/icon.png",
     }}}, "https://chat.test")
     app.state.fluxer.media = "https://media.test/base"
     response = await client.get("/api/meta")
-    assert response.json()["title"] == "Gammy Land Cinema"
+    assert response.json()["title"] == "Test Community Cinema"
     policy = response.headers["content-security-policy"]
     assert "https://brand.test" in policy and "https://media.test" in policy
     assert "unsafe-inline" not in policy
     response = await client.get("/api/me")
-    assert response.json()["error"] == "Sign in with Gammy Land."
+    assert response.json()["error"] == "Sign in with Test Community."
 
 def test_malformed_optional_branding_does_not_break_discovery():
     for public in (None, [], {"branding": []}, {"branding": "invalid"}):
