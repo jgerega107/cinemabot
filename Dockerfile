@@ -22,7 +22,7 @@ RUN curl -fsSLo ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz \
          -o /build/libcinema_encoder.so libavcodec/libavcodec.a libswscale/libswscale.a libavutil/libavutil.a \
          -lx264 -lva-drm -lva -ldrm -lm -ldl -pthread
 
-FROM node:26.13.1-bookworm-slim AS web
+FROM node:26.14.0-bookworm-slim AS web
 WORKDIR /build
 COPY web/package*.json ./
 RUN npm ci
