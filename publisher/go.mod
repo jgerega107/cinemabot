@@ -3,7 +3,7 @@ module github.com/jgerega107/cinemabot/publisher
 go 1.26.8
 
 require (
-	github.com/livekit/protocol v1.55.0
+	github.com/livekit/protocol v1.56.0
 	github.com/livekit/server-sdk-go/v2 v2.20.0
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/webrtc/v4 v4.2.26
