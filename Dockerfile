@@ -1,4 +1,4 @@
-FROM golang:1.27.4-trixie AS publisher
+FROM golang:1.27.5-trixie AS publisher
 WORKDIR /build
 COPY publisher/go.mod publisher/go.sum ./
 RUN go mod download
