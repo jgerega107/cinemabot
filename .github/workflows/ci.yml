@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '11 5 * * 1'
   workflow_dispatch:
 permissions:
   contents: read
@@ -122,14 +124,14 @@ jobs:
           images: ${{ env.IMAGE }}
           flavor: latest=false
           tags: |
-            type=sha,format=long,prefix=sha-
+            type=sha,format=long,prefix=sha-,enable=${{ github.event_name != 'schedule' }}
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=main,enable={{is_default_branch}}
 
       - name: Reuse an immutable commit image
         id: commit
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event_name != 'schedule'
         shell: bash
         run: |
           set -euo pipefail
@@ -152,6 +154,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          pull: ${{ github.event_name == 'schedule' }}
+          no-cache: ${{ github.event_name == 'schedule' }}
           push: ${{ github.event_name != 'pull_request' }}
           load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ github.event_name == 'pull_request' && 'bot:test' || env.CANDIDATE }}

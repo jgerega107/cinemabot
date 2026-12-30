@@ -6,7 +6,7 @@ signature and verification, then tag promotion. Pull requests build and scan
 locally without registry login, publishing, attestation, or signing.
 
 Images are published to ghcr.io/jgerega107/cinemabot. The image name follows
-the repository name. sha-<full commit> is immutable; reruns reuse and recheck
+the repository name. sha-<full commit> is immutable; ordinary reruns reuse and recheck
 that digest. latest and main follow the default branch.
 Musicbot and utilitybot retain fluxer as a compatibility alias.
 Version tags are derived from v* Git tags.
@@ -14,9 +14,14 @@ Release commits must belong to the default branch. Failed candidates may remain
 under build-<run>-<attempt>, but are never promoted. Deploy only a verified
 digest or a promoted tag, never a build tag.
 
+Every Monday at 05:11 UTC, CI pulls the configured base images and rebuilds
+without layer cache, even when the commit has not changed. After verification,
+only the moving aliases advance, never the commit or release tags. Digest-pinned
+deployments require a separate update.
+
 BuildKit emits an SBOM and maximum build provenance in the signed image index.
 Cosign also signs the original BuildKit provenance and SPDX SBOM as attestations
-in GHCR. Reruns reuse those original predicates rather than claiming to rebuild.
+in GHCR. Reused images retain their original predicates.
 This works with user-owned private repositories. Cosign uses
 GitHub OIDC and Sigstore; no signing key or new repository secret is needed.
 Actions are pinned to reviewed commits and maintained by Dependabot. The Cosign
